@@ -12,7 +12,7 @@ ExecStart=__DIR__/.venv/bin/python bot.py --now $SNAP_BOT_FLAGS
 StandardOutput=journal
 StandardError=journal
 # Give the full ADB flow up to 3 minutes before systemd kills it
-TimeoutStartSec=180
+TimeoutStartSec=infinity
 
 [Install]
 WantedBy=multi-user.target
