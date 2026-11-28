@@ -11,43 +11,135 @@ News fetcher and OpenRouter AI quote generator tailored for 20-25 yo (Global New
 import json
 import logging
 import os
+import random
 import re
-import urllib.request
+import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 import requests
 
 logger = logging.getLogger("snap-bot")
 
 GOOGLE_NEWS_RSS = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
 
+# Ordered list of RSS feeds: Google News primary, then independent global/tech fallbacks
+# so a Google 429 rate-limit does not abort the bot run.
+RSS_FEEDS = [
+    GOOGLE_NEWS_RSS,
+    "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "https://feeds.bbci.co.uk/news/technology/rss.xml",
+    "https://www.theguardian.com/world/rss",
+    "https://feeds.npr.org/1001/rss.xml",
+]
 
-def fetch_top_news(count: int = 25) -> list[str]:
-    """Fetch top headlines (up to 25) from global Google News RSS."""
-    headlines = []
+_RSS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+_NEWS_CACHE_FILE = Path(__file__).resolve().parent / ".news_cache.json"
+_DEFAULT_CACHE_TTL_SEC = 1800  # 30 minutes
+
+
+def _read_news_cache(max_age_sec: int | None) -> list[str] | None:
+    """Return cached headlines if present (and within max_age_sec when specified)."""
+    if not _NEWS_CACHE_FILE.exists():
+        return None
     try:
-        req = urllib.request.Request(
-            GOOGLE_NEWS_RSS,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = resp.read()
-
-        root = ET.fromstring(data)
-        items = root.findall(".//item")[:count]
-        for item in items:
-            title_node = item.find("title")
-            if title_node is not None and title_node.text:
-                clean_title = title_node.text.split(" - ")[0].strip()
-                if clean_title and clean_title not in headlines:
-                    headlines.append(clean_title)
-
-        logger.info(f"Fetched {len(headlines)} global headlines from Google News (target: up to {count}).")
+        payload = json.loads(_NEWS_CACHE_FILE.read_text(encoding="utf-8"))
+        headlines = payload.get("headlines")
+        ts = float(payload.get("timestamp", 0))
+        if not isinstance(headlines, list) or not headlines:
+            return None
+        if max_age_sec is not None and (time.time() - ts) > max_age_sec:
+            return None
+        return [str(h) for h in headlines if h]
     except Exception as e:
-        raise RuntimeError(f"Failed to fetch news headlines from RSS: {e}") from e
+        logger.debug(f"Could not read news cache: {e}")
+        return None
 
-    if not headlines:
-        raise RuntimeError("No news headlines could be retrieved.")
+
+def _write_news_cache(headlines: list[str], source: str) -> None:
+    """Persist fetched headlines locally to reduce repeated RSS requests."""
+    try:
+        payload = {
+            "timestamp": time.time(),
+            "source": source,
+            "headlines": headlines,
+        }
+        _NEWS_CACHE_FILE.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError as e:
+        logger.debug(f"Could not write news cache: {e}")
+
+
+def _parse_rss_headlines(xml_bytes: bytes, count: int, strip_source_suffix: bool) -> list[str]:
+    """Extract up to `count` unique headlines from RSS XML bytes."""
+    root = ET.fromstring(xml_bytes)
+    headlines: list[str] = []
+    for item in root.findall(".//item")[:count]:
+        title_node = item.find("title")
+        if title_node is not None and title_node.text:
+            raw_title = title_node.text.strip()
+            clean_title = raw_title.rsplit(" - ", 1)[0].strip() if strip_source_suffix else raw_title
+            if clean_title and clean_title not in headlines:
+                headlines.append(clean_title)
     return headlines
+
+
+def _fetch_rss_feed(url: str, count: int, max_retries: int = 2) -> list[str]:
+    """Fetch and parse a single RSS feed, retrying briefly on HTTP 429 / 5xx."""
+    is_google = "news.google.com" in url
+    for attempt in range(1, max_retries + 1):
+        resp = requests.get(url, headers=_RSS_HEADERS, timeout=12)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            retry_after_raw = resp.headers.get("Retry-After", "").strip()
+            if retry_after_raw.isdigit() and int(retry_after_raw) > 15:
+                raise RuntimeError(
+                    f"HTTP {resp.status_code} from {url} (Retry-After={retry_after_raw}s; skipping)"
+                )
+            if attempt == max_retries:
+                raise RuntimeError(f"HTTP {resp.status_code} from {url} after {max_retries} attempts")
+            delay = int(retry_after_raw) if retry_after_raw.isdigit() else (2 * attempt + random.uniform(0.5, 1.5))
+            logger.warning(f"RSS {url} returned HTTP {resp.status_code}; retrying in {delay:.1f}s...")
+            time.sleep(delay)
+            continue
+
+        resp.raise_for_status()
+        return _parse_rss_headlines(resp.content, count=count, strip_source_suffix=is_google)
+
+    return []
+
+
+def fetch_top_news(count: int = 25, cache_ttl_sec: int = _DEFAULT_CACHE_TTL_SEC) -> list[str]:
+    """Fetch top headlines (up to `count`) with caching, 429 backoff, and fallback RSS feeds."""
+    cached = _read_news_cache(max_age_sec=cache_ttl_sec)
+    if cached:
+        logger.info(f"Using {len(cached[:count])} cached headlines (TTL {cache_ttl_sec}s).")
+        return cached[:count]
+
+    errors: list[str] = []
+    for url in RSS_FEEDS:
+        try:
+            headlines = _fetch_rss_feed(url, count=count)
+            if headlines:
+                logger.info(f"Fetched {len(headlines)} global headlines from {url} (target: up to {count}).")
+                _write_news_cache(headlines, source=url)
+                return headlines
+            errors.append(f"{url}: empty feed")
+        except Exception as e:
+            logger.warning(f"Failed to fetch RSS from {url}: {e}")
+            errors.append(f"{url}: {e}")
+
+    stale = _read_news_cache(max_age_sec=None)
+    if stale:
+        logger.warning(f"All RSS feeds failed; falling back to stale cached headlines ({len(stale[:count])}).")
+        return stale[:count]
+
+    raise RuntimeError(f"Failed to fetch news headlines from all RSS feeds: {'; '.join(errors)}")
 
 
 def generate_news_quote(

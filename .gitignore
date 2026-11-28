@@ -18,6 +18,7 @@ platform-tools/
 *.log
 run_*.log
 snap_caption_*.png
+.news_cache.json
 debug/
 images/
 
