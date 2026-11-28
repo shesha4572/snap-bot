@@ -42,7 +42,7 @@ _RSS_HEADERS = {
 }
 
 _NEWS_CACHE_FILE = Path(__file__).resolve().parent / ".news_cache.json"
-_DEFAULT_CACHE_TTL_SEC = 1800  # 30 minutes
+_DEFAULT_CACHE_TTL_SEC = 14400  # 4 hours
 
 
 def _read_news_cache(max_age_sec: int | None) -> list[str] | None:
