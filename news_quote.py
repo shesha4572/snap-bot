@@ -175,7 +175,8 @@ def generate_news_quote(
         "viral internet moments, absurd world news, or relatable work struggles.\n"
         "- Skip hyper-local American stories: obscure US comedians, state-level bills, college sports.\n"
         "- Write a punchy one-liner: sarcastic, self-aware, or mildly absurd.\n"
-        "- Quote must be 45–75 characters. No emojis. No quotation marks. Full sentence."
+        "- Quote must be 45–75 characters. No emojis. No quotation marks. Full sentence.\n"
+        "- Respond with ONLY a valid JSON object with keys \"chosen_story\" and \"quote\"."
     )
 
     # Few-shot examples as real user/assistant turns — far more effective than
@@ -241,86 +242,112 @@ def generate_news_quote(
     }
 
     max_attempts = 3
+    last_error: str | None = None
     for attempt in range(1, max_attempts + 1):
-      try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_instruction},
-                    *few_shot_messages,
-                    {"role": "user", "content": user_prompt},
-                ],
-                "response_format": _QUOTE_SCHEMA,
-                # 1500 is intentionally high: reasoning/thinking models (e.g. Nemotron)
-                # consume most of their token budget on internal chain-of-thought before
-                # emitting the final JSON. Lowering this causes empty-content responses.
-                "max_tokens": 1500,
-                "temperature": 0.7,
-            },
-            timeout=45,
-        )
-
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"OpenRouter API returned HTTP {resp.status_code}: {resp.text}"
-            )
-
-        data = resp.json()
-        logger.debug(f"OpenRouter raw response: {data}")
-
-        choices = data.get("choices", [])
-        if not choices:
-            raise RuntimeError(f"No choices in OpenRouter response: {data}")
-
-        msg = choices[0].get("message", {})
-        raw_text = (msg.get("content") or "").strip()
-        if not raw_text:
-            logger.warning(f"Attempt {attempt}/{max_attempts}: empty content in response, retrying...")
-            continue
-
-        # With json_schema strict mode the content IS the JSON object - parse directly.
         try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError as je:
-            raise RuntimeError(
-                f"OpenRouter returned non-JSON despite json_schema mode: {je} | raw: {raw_text}"
-            ) from je
-
-        chosen_story = parsed.get("chosen_story", "").strip()
-        caption = parsed.get("quote", "").strip()
-
-        if not caption:
-            raise RuntimeError(f"'quote' key missing or empty in response: {parsed}")
-
-        # Validate that the caption is a real sentence (reject accidental stubs)
-        if len(caption) < 20:
-            raise RuntimeError(
-                f"Generated caption is too short (got {caption!r}). Full response: {parsed}"
+            resp = requests.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        *few_shot_messages,
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "response_format": _QUOTE_SCHEMA,
+                    "provider": {"require_parameters": True},
+                    "plugins": [{"id": "response-healing"}],
+                    # High token budget so reasoning/thinking models finish their
+                    # chain-of-thought and still have room to emit the full JSON.
+                    "max_tokens": 4096,
+                    "temperature": 0.7,
+                },
+                timeout=45,
             )
 
-        # Clean any quotes, asterisks, formatting artifacts
-        cleaned_caption = caption.strip("\"'`*# \n\r")
-        # Hard cap at 75 chars — safe for Snapchat caption bar on all screen sizes
-        final_quote = cleaned_caption[:75].strip()
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"OpenRouter API returned HTTP {resp.status_code}: {resp.text}"
+                )
 
-        if chosen_story:
-            logger.info(f"Chosen News Story: \"{chosen_story}\"")
-        logger.info(f"Generated Gen Z Quote ({len(final_quote)} chars): \"{final_quote}\"")
+            data = resp.json()
+            logger.debug(f"OpenRouter raw response: {data}")
 
-        return final_quote
+            choices = data.get("choices", [])
+            if not choices:
+                raise RuntimeError(f"No choices in OpenRouter response: {data}")
 
-      except Exception as e:
+            choice = choices[0]
+            msg = choice.get("message", {})
+            finish_reason = choice.get("finish_reason")
+            used_model = data.get("model", model)
+            raw_text = (msg.get("content") or "").strip()
+            if not raw_text:
+                has_reasoning = bool(msg.get("reasoning") or msg.get("reasoning_content"))
+                last_error = (
+                    f"empty content (model={used_model}, finish_reason={finish_reason}, "
+                    f"has_reasoning={has_reasoning})"
+                )
+                logger.warning(
+                    f"Attempt {attempt}/{max_attempts}: {last_error}, retrying..."
+                )
+                if attempt < max_attempts:
+                    time.sleep(1.5 * attempt + random.uniform(0.2, 0.8))
+                continue
+
+            # With json_schema strict mode + require_parameters the content IS the JSON object.
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as je:
+                raise RuntimeError(
+                    f"OpenRouter returned non-JSON despite json_schema mode "
+                    f"(model={used_model}, finish_reason={finish_reason}): {je} | raw: {raw_text}"
+                ) from je
+
+            if not isinstance(parsed, dict):
+                raise RuntimeError(
+                    f"OpenRouter returned non-object JSON (model={used_model}): {parsed!r}"
+                )
+
+            chosen_story = str(parsed.get("chosen_story", "")).strip()
+            caption = str(parsed.get("quote", "")).strip()
+
+            if not caption:
+                raise RuntimeError(f"'quote' key missing or empty in response: {parsed}")
+
+            # Validate that the caption is a real sentence (reject accidental stubs)
+            if len(caption) < 20:
+                raise RuntimeError(
+                    f"Generated caption is too short (got {caption!r}). Full response: {parsed}"
+                )
+
+            # Clean any quotes, asterisks, formatting artifacts
+            cleaned_caption = caption.strip("\"'`*# \n\r")
+            # Hard cap at 75 chars — safe for Snapchat caption bar on all screen sizes
+            final_quote = cleaned_caption[:75].strip()
+
+            if chosen_story:
+                logger.info(f"Chosen News Story: \"{chosen_story}\"")
+            logger.info(f"Generated Gen Z Quote ({len(final_quote)} chars): \"{final_quote}\"")
+
+            return final_quote
+
+        except Exception as e:
+            last_error = str(e)
             logger.error(f"OpenRouter API call failed (attempt {attempt}/{max_attempts}): {e}")
             if attempt == max_attempts:
                 raise RuntimeError(f"OpenRouter generation failed after {max_attempts} attempts: {e}") from e
             logger.warning(f"Retrying ({attempt}/{max_attempts})...")
-    raise RuntimeError(f"OpenRouter returned empty content after {max_attempts} attempts")
+            time.sleep(1.5 * attempt + random.uniform(0.2, 0.8))
+
+    raise RuntimeError(
+        f"OpenRouter returned empty content after {max_attempts} attempts"
+        + (f" ({last_error})" if last_error else "")
+    )
 
 
 def sanitize_for_adb(text: str) -> str:
