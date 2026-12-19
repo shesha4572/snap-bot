@@ -263,7 +263,7 @@ def generate_news_quote(
                     "plugins": [{"id": "response-healing"}],
                     # High token budget so reasoning/thinking models finish their
                     # chain-of-thought and still have room to emit the full JSON.
-                    "max_tokens": 4096,
+                    "max_tokens": 8192,
                     "temperature": 0.7,
                 },
                 timeout=45,
