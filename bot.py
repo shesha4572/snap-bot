@@ -306,6 +306,66 @@ class SnapchatBot:
             logger.debug(f"Dynamic lookup for '{query}' failed: {e}")
         return None
 
+    def find_center_by_id(self, resource_id: str) -> tuple[int, int] | None:
+        """Dump UI and dynamically calculate center (x, y) of an element matching resource-id."""
+        try:
+            root = self.get_ui_hierarchy()
+            if root is None:
+                return None
+            for node in root.iter("node"):
+                rid = node.attrib.get("resource-id", "")
+                if resource_id.lower() in rid.lower():
+                    bounds = node.attrib.get("bounds", "")
+                    center = self._bounds_to_center(bounds)
+                    if center:
+                        logger.info(f"Dynamically resolved id '{resource_id}' to {center}")
+                        return center
+        except Exception as e:
+            logger.debug(f"Dynamic lookup for id '{resource_id}' failed: {e}")
+        return None
+
+    def find_send_button(self) -> tuple[int, int] | None:
+        """Dynamically locate the Final Send button on the Send To confirmation bar."""
+        try:
+            root = self.get_ui_hierarchy()
+            if root is None:
+                return None
+            for node in root.iter("node"):
+                rid = node.attrib.get("resource-id", "")
+                desc = node.attrib.get("content-desc", "")
+                if "send_to_send_button" in rid or (desc == "Send" and node.attrib.get("clickable") == "true"):
+                    bounds = node.attrib.get("bounds", "")
+                    center = self._bounds_to_center(bounds)
+                    if center:
+                        logger.info(f"Dynamically resolved Final Send button to {center} (bounds: {bounds})")
+                        return center
+        except Exception as e:
+            logger.debug(f"Dynamic lookup for Final Send button failed: {e}")
+        return None
+
+    def select_recipient_by_search(self, recipient_name: str) -> bool:
+        """Search for a specific recipient on the Send To screen and select them."""
+        search_box = self.find_center_by_id("input_field_edit_text") or (550, 168)
+        self.tap(search_box[0], search_box[1], label="Send To Search Box")
+        time.sleep(1.0)
+
+        search_query = recipient_name.split()[0].strip()
+        logger.info(f"Searching for recipient '{search_query}' (target: '{recipient_name}')...")
+        self.run_adb("shell", "input", "text", sanitize_for_adb(search_query))
+        time.sleep(1.5)
+
+        target_coords = self.find_center_by_desc(recipient_name)
+        if not target_coords:
+            raise RuntimeError(f"Could not find recipient '{recipient_name}' in search results.")
+
+        self.tap(target_coords[0], target_coords[1], label=f"Recipient '{recipient_name}'")
+        time.sleep(1.0)
+
+        # Dismiss keyboard so the confirmation bar settles at the bottom of the screen
+        self.run_adb("shell", "input", "keyevent", "4", check=False)
+        time.sleep(1.0)
+        return True
+
     def discard_active_draft(self, max_attempts: int = 5) -> bool:
         """
         Cleanly discard any active draft, dialog, or preview to restore
@@ -508,31 +568,37 @@ class SnapchatBot:
             menu_delay = self.timings.get("send_to_menu_delay_sec", 2.5)
             time.sleep(menu_delay)
 
-            # Step 9: Tap Shortcut Pill
-            pill_x, pill_y = self.coords.get("shortcut_pill", [194, 337])
-            self.tap(pill_x, pill_y, label=f"Shortcut '{self.config.get('shortcut_emoji')}'")
-            pill_delay = self.timings.get("shortcut_select_delay_sec", 1.5)
-            time.sleep(pill_delay)
-
-            # Step 10: Tap "Select All"
-            sel_coords = self.find_center_by_desc("Select All")
-            if not sel_coords:
-                sel_coords = self.coords.get("select_all", [938, 689])
-            self.tap(sel_coords[0], sel_coords[1], label="'Select All'")
-            time.sleep(1.0)
-
-            # Step 11: Final Send
-            final_x, final_y = self.coords.get("final_send", [960, 2140])
+            # Step 9-10: Select recipient(s)
             if dry_run:
-                logger.info(
-                    f"[DRY-RUN SAFETY] Would tap Final Send at ({final_x}, {final_y}). "
-                    "Skipping tap: NO SNAPS WERE SENT."
-                )
-                status_summary = "SUCCESS (DRY-RUN: Simulation Completed, No Snap Sent)"
+                dry_run_recipient = self.config.get("dry_run_recipient", "Sheshasai Reddy (me)").strip()
+                logger.info(f"[DRY-RUN] Selecting test recipient '{dry_run_recipient}' instead of shortcut...")
+                self.select_recipient_by_search(dry_run_recipient)
             else:
-                self.tap(final_x, final_y, label="Final Send Button")
-                logger.info("Snap sent successfully!")
-                time.sleep(self.timings.get("send_confirm_delay_sec", 2.0))
+                # Step 9: Tap Shortcut Pill
+                pill_x, pill_y = self.coords.get("shortcut_pill", [194, 337])
+                self.tap(pill_x, pill_y, label=f"Shortcut '{self.config.get('shortcut_emoji')}'")
+                pill_delay = self.timings.get("shortcut_select_delay_sec", 1.5)
+                time.sleep(pill_delay)
+
+                # Step 10: Tap "Select All"
+                sel_coords = self.find_center_by_desc("Select All")
+                if not sel_coords:
+                    sel_coords = self.coords.get("select_all", [938, 689])
+                self.tap(sel_coords[0], sel_coords[1], label="'Select All'")
+                time.sleep(1.0)
+
+            # Step 11: Final Send (dynamic lookup with calibrated fallback)
+            send_coords = self.find_send_button()
+            if not send_coords:
+                send_coords = tuple(self.coords.get("final_send", [1005, 2195]))
+                logger.info(f"Using configured fallback Final Send coordinates: {send_coords}")
+            self.tap(send_coords[0], send_coords[1], label="Final Send Button")
+            logger.info("Snap sent successfully!")
+            time.sleep(self.timings.get("send_confirm_delay_sec", 2.0))
+
+            if dry_run:
+                status_summary = f"SUCCESS (DRY-RUN: Test Snap Sent to {dry_run_recipient})"
+            else:
                 status_summary = "SUCCESS (Snap Delivered to Shortcut)"
 
             success = True
@@ -593,7 +659,7 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run through all steps up to recipient selection without sending",
+        help="Send a test snap to dry_run_recipient (Sheshasai Reddy (me)) instead of the shortcut",
     )
     parser.add_argument("--status", action="store_true", help="Check device status and battery")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug console output")

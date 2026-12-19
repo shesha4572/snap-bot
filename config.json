@@ -1,6 +1,7 @@
 {
   "device": "192.168.0.106:5555",
   "shortcut_emoji": "\ud83d\ude42",
+  "dry_run_recipient": "Sheshasai Reddy (me)",
   "news_quote": {
     "enabled": true,
     "openrouter_api_key": "",
@@ -48,8 +49,8 @@
       689
     ],
     "final_send": [
-      960,
-      2140
+      1005,
+      2195
     ]
   }
 }
