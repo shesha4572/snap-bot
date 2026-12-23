@@ -1,5 +1,5 @@
 [Unit]
-Description=Snapchat Shortcut Automation Bot (one-shot run)
+Description=Snapchat Automation Bot – Send Approved Snap
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=oneshot
 User=%i
 WorkingDirectory=__DIR__
 EnvironmentFile=__DIR__/.env
-ExecStart=__DIR__/.venv/bin/python bot.py --now $SNAP_BOT_FLAGS
+ExecStart=__DIR__/.venv/bin/python bot.py --send $SNAP_BOT_FLAGS
 StandardOutput=journal
 StandardError=journal
 # Give the full ADB flow up to 30 minutes before systemd kills it

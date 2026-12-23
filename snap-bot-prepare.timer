@@ -1,0 +1,12 @@
+[Unit]
+Description=Snapchat Automation Bot – Prepare Draft Captions Timer
+Requires=snap-bot-prepare@%i.service
+
+[Timer]
+# Adjust to run before snap-bot-send timer (e.g. 1 hour earlier)
+OnCalendar=*-*-* 08:00:00
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Snapchat Automation Bot – Send Approved Snap Timer
+Requires=snap-bot-send@%i.service
+
+[Timer]
+# Adjust to run after snap-bot-prepare timer
+OnCalendar=*-*-* 09:00:00
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

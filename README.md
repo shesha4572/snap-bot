@@ -6,11 +6,13 @@ Automates taking a daily snap and sending it to your friends shortcut (streak ma
 
 - **Zero Ban Risk** — ADB touch simulation on a real Android device, indistinguishable from a human tap.
 - **Gen Z AI News Captions** — Pulls the top 25 global headlines daily, picks the most relatable story for 20–25 year-olds, and generates a witty one-liner (≤ 75 chars) via OpenRouter.
-- **Strict Fail-Safe** — If the AI quote fails or the API key is missing the bot aborts immediately. It will never send an uncaptioned snap.
-- **Post-Run Email Report** — Win or fail, you get an email with the status, the generated quote, the verbose log, and a screenshot of the captioned snap. All files self-delete from disk after sending.
-- **Dry-Run Mode** — Full simulation up to the final send tap. Nothing is actually sent.
-- **systemd Timer Scheduling** — Frequency is controlled entirely by a systemd timer (not Python). Change it any time with `./deploy.sh --reconfigure`.
-- **Pi Zero 2 W Ready** — < 35 MB RAM, ~15 s runtime per trigger.
+- **Decoupled Human-in-the-Loop Approval** — Two-stage workflow using `ntfy` and local SQLite (`snap_queue.db`). No webhooks, no background daemon, no blocking wait loops.
+- **Uncaptioned Fallback** — If no approved captions exist from the last 24h during send, the bot logs cleanly and sends a snap with no caption.
+- **Automatic Queue Pruning** — Captions older than 48h are deleted from SQLite automatically.
+- **Post-Run Email Report** — Win or fail, you get an email with the status, the caption, the verbose log, and a screenshot of the captioned snap. All temporary files self-delete from disk after sending.
+- **Dry-Run Mode** — Test the flow against your configured `dry_run_recipient` instead of the shortcut.
+- **Two `systemd` Timers** — Separate timers for preparing drafts (`snap-bot-prepare`) and polling replies + sending (`snap-bot-send`). Change schedules or env vars any time with `./deploy.sh --reconfigure`.
+- **Pi Zero 2 W Ready** — Python 3.11+, stdlib `sqlite3` + `requests`, < 35 MB RAM.
 
 ---
 
@@ -55,18 +57,24 @@ The script will interactively ask for:
 | **Gmail SMTP user** | Your Gmail address |
 | **Gmail App Password** | From Google Account → Security → App Passwords |
 | **Recipient email** | Where to send run reports |
+| **ntfy base URL** | Defaults to `https://ntfy.sh` |
+| **ntfy draft topic** | Private topic for Approve/Skip drafts and run summaries |
+| **ntfy reply topic** | Private topic where Approve/Skip buttons POST `yes:<id>` / `no:<id>` |
+| **SQLite queue DB path** | Defaults to `snap_queue.db` |
+| **Default approve** | `true` to auto-approve unanswered drafts on send, or `false` (default) |
+| **Draft count** | Draft captions generated per `--prepare` run (default `1`) |
 | **Bot mode** | `dry-run` to test, `live` to actually send |
-| **Schedule frequency** | A systemd `OnCalendar` expression (see examples below) |
+| **Prepare / Send schedules** | Two systemd `OnCalendar` expressions (e.g. `08:00` prepare, `09:00` send) |
 
 Schedule examples:
 ```
-*-*-* 09:00:00        every day at 09:00
+*-*-* 08:00:00        every day at 08:00 (prepare drafts)
+*-*-* 09:00:00        every day at 09:00 (poll replies & send)
 *-*-* 00/4:00:00      every 4 hours
-*-*-* 00/6:00:00      every 6 hours
 Mon..Fri *-*-* 08:00  weekdays at 08:00
 ```
 
-Credentials are saved to `.env` (chmod 600) and never committed to git.
+Credentials and topic names are saved to `.env` (chmod 600) and never committed to git. See [.env.example](.env.example) for placeholders.
 
 ---
 
@@ -86,33 +94,37 @@ Change schedule, mode, or credentials at any time — no reinstall needed:
 # Check phone is reachable + battery level
 .venv/bin/python bot.py --status
 
-# Full dry-run (no snap sent)
+# Stage 1: generate draft caption(s), store in SQLite, send ntfy Approve/Skip buttons
+.venv/bin/python bot.py --prepare
+.venv/bin/python bot.py --prepare --count 3
+
+# Stage 2: poll ntfy replies, prune >48h history, send 1 approved caption (last 24h) or uncaptioned snap
+.venv/bin/python bot.py --send --dry-run
+.venv/bin/python bot.py --send
+
+# Direct one-shot run (generates caption and sends immediately, bypassing queue)
 .venv/bin/python bot.py --now --dry-run
-
-# Send a snap immediately (live)
-.venv/bin/python bot.py --now
-
-# Verbose debug output
-.venv/bin/python bot.py --now --dry-run --debug
+.venv/bin/python bot.py --now --debug
 ```
 
 ---
 
-## Managing the Service
+## Managing the Services
 
 ```bash
-./deploy.sh --status      # next scheduled run + device status
-./deploy.sh --run-now     # fire immediately outside the timer
-./deploy.sh --logs        # live journal log tail
-./deploy.sh --reconfigure # change schedule / env vars
+./deploy.sh --status        # next scheduled runs for prepare/send + device status
+./deploy.sh --prepare-now   # generate & publish draft(s) immediately
+./deploy.sh --run-now       # poll replies & send immediately
+./deploy.sh --logs          # live journal log tail (prepare & send)
+./deploy.sh --reconfigure   # change schedules / env vars
 ```
 
 Or via systemctl directly:
 
 ```bash
-systemctl --user status snap-bot@$USER.timer
-systemctl --user list-timers snap-bot@$USER.timer
-journalctl --user -u snap-bot@$USER.service -f
+systemctl status snap-bot-prepare@$USER.timer snap-bot-send@$USER.timer
+systemctl list-timers snap-bot-prepare@$USER.timer snap-bot-send@$USER.timer
+journalctl -u snap-bot-prepare@$USER.service -u snap-bot-send@$USER.service -f
 ```
 
 ---

@@ -23,6 +23,18 @@ from pathlib import Path
 
 from mailer import send_run_email
 from news_quote import fetch_top_news, generate_news_quote, sanitize_for_adb
+from queue_store import (
+    get_approved_captions,
+    get_ntfy_config,
+    init_db,
+    insert_caption,
+    mark_caption_status,
+    poll_and_apply_replies,
+    prune_old_captions,
+    publish_draft_notification,
+    publish_summary_notification,
+    set_ntfy_msg_id,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -479,7 +491,23 @@ class SnapchatBot:
         time.sleep(0.3)
         self.run_adb("shell", "am", "force-stop", "com.snapchat.android", check=False)
 
-    def run_flow(self, dry_run: bool = False) -> bool:
+    def generate_caption(self, headlines: list[str] | None = None) -> str:
+        """Fetch headlines (if needed) and generate a single AI news quote."""
+        api_key = (
+            self.news_cfg.get("openrouter_api_key", "").strip()
+            or os.getenv("OPENROUTER_API_KEY", "").strip()
+        )
+        model = self.news_cfg.get("model", "openrouter/free")
+        if headlines is None:
+            headlines = fetch_top_news(count=25)
+        return generate_news_quote(api_key=api_key, model=model, headlines=headlines)
+
+    def run_flow(
+        self,
+        dry_run: bool = False,
+        caption_override: str | None = None,
+        skip_caption_generation: bool = False,
+    ) -> bool:
         """
         Execute the full automated streak sending flow with:
         1. Pre-generated AI quote from top 25 news stories
@@ -509,16 +537,16 @@ class SnapchatBot:
         logger.info(f"Logging verbose output to: {log_file.name}")
 
         try:
-            # Step 1: Pre-generate AI News Quote
-            if self.news_cfg.get("enabled", True):
+            # Step 1: Pre-generate AI News Quote (or use pre-approved queue caption)
+            if skip_caption_generation:
+                caption_text = caption_override
+                if caption_text:
+                    logger.info(f"Using approved caption: \"{caption_text}\" ({len(caption_text)} chars)")
+                else:
+                    logger.info("No caption provided; sending snap without caption.")
+            elif self.news_cfg.get("enabled", True):
                 logger.info("Fetching top 25 news stories and requesting AI quote for Gen Z...")
-                api_key = (
-                    self.news_cfg.get("openrouter_api_key", "").strip()
-                    or os.getenv("OPENROUTER_API_KEY", "").strip()
-                )
-                model = self.news_cfg.get("model", "openrouter/free")
-                headlines = fetch_top_news(count=25)
-                caption_text = generate_news_quote(api_key=api_key, model=model, headlines=headlines)
+                caption_text = self.generate_caption()
                 logger.info(f"AI Quote ready: \"{caption_text}\" ({len(caption_text)} chars)")
 
             # Step 2: Ensure device connection
@@ -651,11 +679,142 @@ class SnapchatBot:
         return success
 
 
+def prepare_drafts(bot: SnapchatBot, count: int = 1) -> bool:
+    """
+    Stage 1 (--prepare): generate `count` draft caption(s), save as PENDING in SQLite,
+    publish Approve/Skip ntfy notifications, record ntfy_msg_id, and exit immediately.
+    """
+    if count < 1:
+        raise ValueError("Draft count must be at least 1.")
+
+    cfg = get_ntfy_config(BASE_DIR)
+    conn = init_db(cfg["db_path"])
+    try:
+        prune_old_captions(conn)
+        logger.info(f"Preparing {count} draft caption(s) (db={cfg['db_path']})...")
+        headlines = fetch_top_news(count=25)
+
+        published = 0
+        for idx in range(1, count + 1):
+            caption = bot.generate_caption(headlines=headlines)
+            row_id = insert_caption(conn, caption)
+            logger.info(f"Inserted draft #{row_id} ({idx}/{count}): \"{caption}\"")
+
+            msg_id = publish_draft_notification(cfg, row_id, caption)
+            if msg_id:
+                set_ntfy_msg_id(conn, row_id, msg_id)
+            logger.info(f"Published ntfy draft notification for #{row_id} (ntfy_msg_id={msg_id})")
+            published += 1
+
+        logger.info(f"Draft preparation complete: {published} caption(s) queued.")
+        return True
+    finally:
+        conn.close()
+
+
+def send_approved(bot: SnapchatBot, dry_run: bool = False) -> bool:
+    """
+    Stage 2 (--send): poll ntfy replies, apply decisions, pick one APPROVED caption
+    from the last 24h (or send with no caption if none), prune history >48h,
+    update row status immediately after ADB completes, and publish one summary ntfy.
+    """
+    cfg = get_ntfy_config(BASE_DIR)
+    conn = init_db(cfg["db_path"])
+    sent_count = 0
+    failed_count = 0
+    skipped_count = 0
+    note = ""
+    success = False
+
+    try:
+        poll_stats = poll_and_apply_replies(conn, cfg)
+        skipped_count = int(poll_stats["skipped_by_reply"])
+        logger.info(
+            f"Reply poll complete: events={poll_stats['events_seen']}, "
+            f"approved={poll_stats['approved_by_reply']}, "
+            f"skipped={poll_stats['skipped_by_reply']}, "
+            f"default_approved={poll_stats['default_approved']}, "
+            f"last_reply_id={poll_stats['last_reply_id']}"
+        )
+
+        # Keep only 48 hours of caption history in DB
+        prune_old_captions(conn)
+
+        approved = get_approved_captions(conn)
+        if approved:
+            row_id, chosen_caption = approved[0]
+            logger.info(
+                f"Found {len(approved)} approved caption(s) from last 24h; "
+                f"sending #{row_id}: \"{chosen_caption}\""
+            )
+            success = bot.run_flow(
+                dry_run=dry_run,
+                caption_override=chosen_caption,
+                skip_caption_generation=True,
+            )
+            if success:
+                mark_caption_status(conn, row_id, "SENT", sent_at=int(time.time()))
+                sent_count = 1
+                note = f"Caption #{row_id} sent."
+            else:
+                mark_caption_status(conn, row_id, "FAILED")
+                failed_count = 1
+                note = f"Caption #{row_id} failed to send."
+        else:
+            logger.info("No APPROVED captions from the last 24h; sending snap with no caption.")
+            success = bot.run_flow(
+                dry_run=dry_run,
+                caption_override=None,
+                skip_caption_generation=True,
+            )
+            if success:
+                sent_count = 1
+                note = "Sent snap with no caption (no approved drafts)."
+            else:
+                failed_count = 1
+                note = "Failed to send uncaptioned snap."
+
+        try:
+            publish_summary_notification(
+                cfg,
+                sent=sent_count,
+                skipped=skipped_count,
+                failed=failed_count,
+                note=note,
+            )
+            logger.info(
+                f"Published ntfy summary notification (sent={sent_count}, "
+                f"skipped={skipped_count}, failed={failed_count})."
+            )
+        except Exception as notify_err:
+            logger.warning(f"Could not publish ntfy summary notification: {notify_err}")
+
+        return success
+    finally:
+        conn.close()
+
+
 def main():
     load_persistent_env()
 
     parser = argparse.ArgumentParser(description="Snapchat Shortcut Automation Bot")
     parser.add_argument("--now", action="store_true", help="Run the sending routine immediately")
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Generate draft caption(s), store in SQLite, and send ntfy Approve/Skip notifications",
+    )
+    parser.add_argument(
+        "--send",
+        action="store_true",
+        help="Poll ntfy replies, send one approved caption (or uncaptioned snap), and notify summary",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=int(os.getenv("SNAP_DRAFT_COUNT", "1")),
+        help="Number of draft captions to generate in --prepare mode (default: 1)",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -687,6 +846,14 @@ def main():
         print(f"  Battery:   {status.get('battery')}")
         print(f"  Awake:     {status.get('screen_awake')}\n")
         return
+
+    if args.prepare:
+        success = prepare_drafts(bot, count=args.count)
+        sys.exit(0 if success else 1)
+
+    if args.send:
+        success = send_approved(bot, dry_run=args.dry_run)
+        sys.exit(0 if success else 1)
 
     if args.now:
         success = bot.run_flow(dry_run=args.dry_run)

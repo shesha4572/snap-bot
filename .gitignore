@@ -19,6 +19,10 @@ platform-tools/
 run_*.log
 snap_caption_*.png
 .news_cache.json
+snap_queue.db
+*.db-wal
+*.db-shm
+*.db-journal
 debug/
 images/
 

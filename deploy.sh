@@ -3,11 +3,12 @@
 #  deploy.sh — Snap-Bot full setup & reconfigure script
 #
 #  Usage:
-#    ./deploy.sh               First-time install (installs deps, sets env, sets schedule)
-#    ./deploy.sh --reconfigure Change schedule frequency or env vars without reinstalling
-#    ./deploy.sh --status      Show timer status and next run time
-#    ./deploy.sh --run-now     Fire the bot immediately (outside the timer)
-#    ./deploy.sh --logs        Tail live journal logs
+#    ./deploy.sh               First-time install (installs deps, sets env, sets schedules)
+#    ./deploy.sh --reconfigure Change schedule frequencies or env vars without reinstalling
+#    ./deploy.sh --status      Show timer statuses and next run times
+#    ./deploy.sh --run-now     Fire snap-bot-send immediately (outside the timer)
+#    ./deploy.sh --prepare-now Fire snap-bot-prepare immediately (outside the timer)
+#    ./deploy.sh --logs        Tail live journal logs for prepare & send services
 # =============================================================================
 set -euo pipefail
 
@@ -41,10 +42,15 @@ prompt_secret() {
 # ── Paths ─────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
-SERVICE_NAME="snap-bot@${USER}"
 TIMER_NAME="snap-bot@${USER}.timer"
-SERVICE_SRC="${SCRIPT_DIR}/snap-bot.service"
-TIMER_SRC="${SCRIPT_DIR}/snap-bot.timer"
+PREPARE_SERVICE_NAME="snap-bot-prepare@${USER}"
+PREPARE_TIMER_NAME="snap-bot-prepare@${USER}.timer"
+PREPARE_SERVICE_SRC="${SCRIPT_DIR}/snap-bot-prepare.service"
+PREPARE_TIMER_SRC="${SCRIPT_DIR}/snap-bot-prepare.timer"
+SEND_SERVICE_NAME="snap-bot-send@${USER}"
+SEND_TIMER_NAME="snap-bot-send@${USER}.timer"
+SEND_SERVICE_SRC="${SCRIPT_DIR}/snap-bot-send.service"
+SEND_TIMER_SRC="${SCRIPT_DIR}/snap-bot-send.timer"
 SYSTEMD_DIR="/etc/systemd/system"
 
 # ── Load existing .env if present ────────────────────────────────────────────
@@ -64,6 +70,7 @@ MODE_INSTALL=true
 MODE_RECONFIG=false
 MODE_STATUS=false
 MODE_RUN_NOW=false
+MODE_PREPARE_NOW=false
 MODE_LOGS=false
 
 for arg in "$@"; do
@@ -71,9 +78,10 @@ for arg in "$@"; do
         --reconfigure) MODE_INSTALL=false; MODE_RECONFIG=true ;;
         --status)      MODE_INSTALL=false; MODE_STATUS=true ;;
         --run-now)     MODE_INSTALL=false; MODE_RUN_NOW=true ;;
+        --prepare-now) MODE_INSTALL=false; MODE_PREPARE_NOW=true ;;
         --logs)        MODE_INSTALL=false; MODE_LOGS=true ;;
         --help|-h)
-            echo "Usage: $0 [--reconfigure|--status|--run-now|--logs]"
+            echo "Usage: $0 [--reconfigure|--status|--run-now|--prepare-now|--logs]"
             exit 0 ;;
     esac
 done
@@ -83,11 +91,11 @@ done
 # ══════════════════════════════════════════════════════════════════════════════
 if $MODE_STATUS; then
     header "Snap-Bot Timer Status"
-    systemctl status "$TIMER_NAME" --no-pager 2>/dev/null \
-        || warn "Timer not installed yet. Run ./deploy.sh to install."
+    systemctl status "$PREPARE_TIMER_NAME" "$SEND_TIMER_NAME" --no-pager 2>/dev/null \
+        || warn "Prepare/send timers not installed yet. Run ./deploy.sh to install."
     echo ""
     info "Next scheduled runs:"
-    systemctl list-timers "$TIMER_NAME" --no-pager 2>/dev/null || true
+    systemctl list-timers "$PREPARE_TIMER_NAME" "$SEND_TIMER_NAME" --no-pager 2>/dev/null || true
     echo ""
     info "Device status:"
     "${SCRIPT_DIR}/.venv/bin/python" "${SCRIPT_DIR}/bot.py" --status 2>&1 || true
@@ -98,18 +106,30 @@ fi
 #  --logs
 # ══════════════════════════════════════════════════════════════════════════════
 if $MODE_LOGS; then
-    exec journalctl -u "${SERVICE_NAME}.service" -f
+    exec journalctl -u "${PREPARE_SERVICE_NAME}.service" -u "${SEND_SERVICE_NAME}.service" -f
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  --run-now  (fire immediately outside timer)
+#  --prepare-now  (fire draft generation immediately outside timer)
+# ══════════════════════════════════════════════════════════════════════════════
+if $MODE_PREPARE_NOW; then
+    load_env
+    header "Running snap-bot-prepare immediately"
+    sudo systemctl start "${PREPARE_SERVICE_NAME}.service" \
+        && info "Done! Check logs: journalctl -u ${PREPARE_SERVICE_NAME}.service -n 50" \
+        || err "Service start failed — is it installed? Run ./deploy.sh first."
+    exit 0
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  --run-now  (fire send stage immediately outside timer)
 # ══════════════════════════════════════════════════════════════════════════════
 if $MODE_RUN_NOW; then
     load_env
-    header "Running snap-bot immediately"
+    header "Running snap-bot-send immediately"
     info "Flags: ${SNAP_BOT_FLAGS:-none (live mode)}"
-    sudo systemctl start "${SERVICE_NAME}.service" \
-        && info "Done! Check logs: journalctl -u ${SERVICE_NAME}.service -n 50" \
+    sudo systemctl start "${SEND_SERVICE_NAME}.service" \
+        && info "Done! Check logs: journalctl -u ${SEND_SERVICE_NAME}.service -n 50" \
         || err "Service start failed — is it installed? Run ./deploy.sh first."
     exit 0
 fi
@@ -143,6 +163,14 @@ NEW_OPENROUTER_KEY=$(prompt_secret "OpenRouter API Key" "${OPENROUTER_API_KEY:-}
 NEW_SMTP_USER=$(prompt_with_default "Gmail SMTP user (your Gmail address)" "${SMTP_USER:-}")
 NEW_SMTP_PASS=$(prompt_secret "Gmail App Password" "${SMTP_PASS:-}")
 NEW_RECIPIENT=$(prompt_with_default "Recipient email for reports" "${RECIPIENT_EMAIL:-$NEW_SMTP_USER}")
+echo ""
+echo "  ntfy + SQLite caption approval workflow:"
+NEW_NTFY_BASE=$(prompt_with_default "ntfy base URL" "${NTFY_BASE:-https://ntfy.sh}")
+NEW_NTFY_DRAFT_TOPIC=$(prompt_with_default "ntfy draft topic (Approve/Skip + summary)" "${NTFY_DRAFT_TOPIC:-}")
+NEW_NTFY_REPLY_TOPIC=$(prompt_with_default "ntfy reply topic (button POST target)" "${NTFY_REPLY_TOPIC:-}")
+NEW_SNAP_DB_PATH=$(prompt_with_default "SQLite queue DB path" "${SNAP_DB_PATH:-snap_queue.db}")
+NEW_DEFAULT_APPROVE=$(prompt_with_default "Default approve unanswered drafts? (true/false)" "${DEFAULT_APPROVE:-false}")
+NEW_SNAP_DRAFT_COUNT=$(prompt_with_default "Draft captions to generate per --prepare run" "${SNAP_DRAFT_COUNT:-1}")
 
 # ── 3. Bot Mode (dry-run or live) ─────────────────────────────────────────────
 header "$(if $MODE_RECONFIG; then echo "Reconfigure — Bot Mode"; else echo "Step 4 — Bot Mode"; fi)"
@@ -164,35 +192,41 @@ case "$input_mode" in
     *)    warn "Unrecognised input '${input_mode}', keeping current mode: ${CURRENT_MODE}"; NEW_FLAGS="$CURRENT_FLAGS" ;;
 esac
 
-# ── 4. Schedule Frequency ─────────────────────────────────────────────────────
-header "$(if $MODE_RECONFIG; then echo "Reconfigure — Schedule Frequency"; else echo "Step 5 — Schedule Frequency"; fi)"
+# ── 4. Schedule Frequencies (Prepare & Send) ─────────────────────────────────
+header "$(if $MODE_RECONFIG; then echo "Reconfigure — Schedule Frequencies"; else echo "Step 5 — Schedule Frequencies"; fi)"
 cat <<'EOF'
-  Enter a systemd OnCalendar expression. Examples:
-    daily                     → once a day at midnight
-    *-*-* 09:00:00            → every day at 09:00
-    *-*-* 00/4:00:00          → every 4 hours
-    *-*-* 00/6:00:00          → every 6 hours
+  Enter systemd OnCalendar expressions for the two decoupled timers. Examples:
+    *-*-* 08:00:00            → every day at 08:00 (prepare drafts)
+    *-*-* 09:00:00            → every day at 09:00 (poll replies & send)
     Mon..Fri *-*-* 08:00:00   → weekdays at 08:00
 
   Press Enter to keep the current value.
 EOF
 echo ""
 
-# Read current timer OnCalendar value from installed timer (if any) or the template
-CURRENT_CALENDAR=$(systemctl cat "$TIMER_NAME" 2>/dev/null \
+CURRENT_PREPARE_CAL=$(systemctl cat "$PREPARE_TIMER_NAME" 2>/dev/null \
     | grep '^OnCalendar=' | head -1 | cut -d= -f2 || echo "")
-[[ -z "$CURRENT_CALENDAR" ]] && CURRENT_CALENDAR="daily"
+[[ -z "$CURRENT_PREPARE_CAL" ]] && CURRENT_PREPARE_CAL="*-*-* 08:00:00"
 
-read -r -p "  OnCalendar [current: ${CURRENT_CALENDAR}]: " input_calendar
-NEW_CALENDAR="${input_calendar:-$CURRENT_CALENDAR}"
+read -r -p "  Prepare OnCalendar [current: ${CURRENT_PREPARE_CAL}]: " input_prepare_cal
+NEW_PREPARE_CAL="${input_prepare_cal:-$CURRENT_PREPARE_CAL}"
+
+CURRENT_SEND_CAL=$(systemctl cat "$SEND_TIMER_NAME" 2>/dev/null \
+    | grep '^OnCalendar=' | head -1 | cut -d= -f2 || echo "")
+[[ -z "$CURRENT_SEND_CAL" ]] && CURRENT_SEND_CAL="*-*-* 09:00:00"
+
+read -r -p "  Send OnCalendar [current: ${CURRENT_SEND_CAL}]: " input_send_cal
+NEW_SEND_CAL="${input_send_cal:-$CURRENT_SEND_CAL}"
 
 # Validate with systemd-analyze if available
 if command -v systemd-analyze &>/dev/null; then
-    if ! systemd-analyze calendar "$NEW_CALENDAR" &>/dev/null; then
-        warn "systemd-analyze reports '${NEW_CALENDAR}' may be invalid — double-check the syntax."
-        read -r -p "  Continue anyway? [y/N]: " cont
-        [[ "${cont,,}" == "y" ]] || err "Aborted."
-    fi
+    for cal_expr in "$NEW_PREPARE_CAL" "$NEW_SEND_CAL"; do
+        if ! systemd-analyze calendar "$cal_expr" &>/dev/null; then
+            warn "systemd-analyze reports '${cal_expr}' may be invalid — double-check the syntax."
+            read -r -p "  Continue anyway? [y/N]: " cont
+            [[ "${cont,,}" == "y" ]] || err "Aborted."
+        fi
+    done
 fi
 
 # ── 5. Write .env file and update config.json ─────────────────────────────────
@@ -203,17 +237,25 @@ if [[ ! -x "$PYTHON" ]]; then
     PYTHON="$(command -v python3)"
 fi
 
-"$PYTHON" - "$SCRIPT_DIR" "$NEW_OPENROUTER_KEY" "$NEW_SMTP_USER" "$NEW_SMTP_PASS" "$NEW_RECIPIENT" "$NEW_FLAGS" <<'PYEOF'
+"$PYTHON" - "$SCRIPT_DIR" "$NEW_OPENROUTER_KEY" "$NEW_SMTP_USER" "$NEW_SMTP_PASS" "$NEW_RECIPIENT" "$NEW_FLAGS" \
+    "$NEW_NTFY_BASE" "$NEW_NTFY_DRAFT_TOPIC" "$NEW_NTFY_REPLY_TOPIC" "$NEW_SNAP_DB_PATH" \
+    "$NEW_DEFAULT_APPROVE" "$NEW_SNAP_DRAFT_COUNT" <<'PYEOF'
 import sys
 import json
 import pathlib
 
-script_dir = pathlib.Path(sys.argv[1]).resolve()
-api_key   = sys.argv[2].strip()
-smtp_user = sys.argv[3].strip()
-smtp_pass = sys.argv[4].strip()
-recip     = sys.argv[5].strip()
-flags     = sys.argv[6].strip()
+script_dir   = pathlib.Path(sys.argv[1]).resolve()
+api_key      = sys.argv[2].strip()
+smtp_user    = sys.argv[3].strip()
+smtp_pass    = sys.argv[4].strip()
+recip        = sys.argv[5].strip()
+flags        = sys.argv[6].strip()
+ntfy_base    = sys.argv[7].strip()
+draft_topic  = sys.argv[8].strip()
+reply_topic  = sys.argv[9].strip()
+db_path      = sys.argv[10].strip()
+def_approve  = sys.argv[11].strip()
+draft_count  = sys.argv[12].strip()
 
 # Safely write .env (wrap in quotes to preserve spaces/special chars)
 env_file = script_dir / ".env"
@@ -225,6 +267,12 @@ with open(env_file, "w", encoding="utf-8") as f:
     f.write(f'SMTP_PASS="{smtp_pass}"\n')
     f.write(f'RECIPIENT_EMAIL="{recip}"\n')
     f.write(f'SNAP_BOT_FLAGS="{flags}"\n')
+    f.write(f'NTFY_BASE="{ntfy_base}"\n')
+    f.write(f'NTFY_DRAFT_TOPIC="{draft_topic}"\n')
+    f.write(f'NTFY_REPLY_TOPIC="{reply_topic}"\n')
+    f.write(f'SNAP_DB_PATH="{db_path}"\n')
+    f.write(f'DEFAULT_APPROVE="{def_approve}"\n')
+    f.write(f'SNAP_DRAFT_COUNT="{draft_count}"\n')
 
 # Patch config.json
 cfg_path = script_dir / "config.json"
@@ -255,39 +303,56 @@ chmod 600 "$ENV_FILE"
 info "Saved to ${ENV_FILE} (mode 600)."
 
 # ── 6. Install / update systemd units ────────────────────────────────────────
-header "Installing systemd Service + Timer"
+header "Installing systemd Prepare + Send Services & Timers"
 
-# Template the actual directory into the service unit
-SERVICE_TMP=$(mktemp)
-sed "s|__DIR__|${SCRIPT_DIR}|g" "$SERVICE_SRC" > "$SERVICE_TMP"
+PREPARE_SVC_TMP=$(mktemp)
+PREPARE_TMR_TMP=$(mktemp)
+SEND_SVC_TMP=$(mktemp)
+SEND_TMR_TMP=$(mktemp)
 
-# Stamp the chosen calendar into the timer unit on disk
-TIMER_TMP=$(mktemp)
-sed "s|^OnCalendar=.*|OnCalendar=${NEW_CALENDAR}|" "$TIMER_SRC" > "$TIMER_TMP"
+sed "s|__DIR__|${SCRIPT_DIR}|g" "$PREPARE_SERVICE_SRC" > "$PREPARE_SVC_TMP"
+sed "s|^OnCalendar=.*|OnCalendar=${NEW_PREPARE_CAL}|" "$PREPARE_TIMER_SRC" > "$PREPARE_TMR_TMP"
+sed "s|__DIR__|${SCRIPT_DIR}|g" "$SEND_SERVICE_SRC" > "$SEND_SVC_TMP"
+sed "s|^OnCalendar=.*|OnCalendar=${NEW_SEND_CAL}|" "$SEND_TIMER_SRC" > "$SEND_TMR_TMP"
 
-sudo install -m 644 "$SERVICE_TMP" "${SYSTEMD_DIR}/snap-bot@.service"
-sudo install -m 644 "$TIMER_TMP"   "${SYSTEMD_DIR}/${TIMER_NAME}"
-rm -f "$SERVICE_TMP" "$TIMER_TMP"
+sudo install -m 644 "$PREPARE_SVC_TMP" "${SYSTEMD_DIR}/snap-bot-prepare@.service"
+sudo install -m 644 "$PREPARE_TMR_TMP" "${SYSTEMD_DIR}/${PREPARE_TIMER_NAME}"
+sudo install -m 644 "$SEND_SVC_TMP"    "${SYSTEMD_DIR}/snap-bot-send@.service"
+sudo install -m 644 "$SEND_TMR_TMP"    "${SYSTEMD_DIR}/${SEND_TIMER_NAME}"
+rm -f "$PREPARE_SVC_TMP" "$PREPARE_TMR_TMP" "$SEND_SVC_TMP" "$SEND_TMR_TMP"
 
 sudo systemctl daemon-reload
 
-# Enable & (re)start the timer; leave the service to be triggered by the timer
-sudo systemctl enable --now "${TIMER_NAME}" 2>/dev/null \
-    || { sudo systemctl enable "${TIMER_NAME}"; sudo systemctl restart "${TIMER_NAME}"; }
+# Disable the legacy single-shot timer if it was enabled, to avoid duplicate sends
+if systemctl is-enabled --quiet "${TIMER_NAME}" 2>/dev/null; then
+    sudo systemctl disable --now "${TIMER_NAME}"
+    warn "Disabled legacy ${TIMER_NAME} so it does not double-send."
+fi
 
-info "Timer enabled and running."
+sudo systemctl enable --now "${PREPARE_TIMER_NAME}" 2>/dev/null \
+    || { sudo systemctl enable "${PREPARE_TIMER_NAME}"; sudo systemctl restart "${PREPARE_TIMER_NAME}"; }
+sudo systemctl enable --now "${SEND_TIMER_NAME}" 2>/dev/null \
+    || { sudo systemctl enable "${SEND_TIMER_NAME}"; sudo systemctl restart "${SEND_TIMER_NAME}"; }
+
+info "Prepare and Send timers enabled and running."
 
 # ── 7. Summary ────────────────────────────────────────────────────────────────
 header "✅ All Done!"
 echo ""
-echo "  Schedule  : ${NEW_CALENDAR}"
-echo "  Bot mode  : ${input_mode}"
-echo "  Env file  : ${ENV_FILE}"
+echo "  Prepare schedule : ${NEW_PREPARE_CAL}"
+echo "  Send schedule    : ${NEW_SEND_CAL}"
+echo "  Bot mode         : ${input_mode}"
+echo "  ntfy base        : ${NEW_NTFY_BASE}"
+echo "  Queue DB         : ${NEW_SNAP_DB_PATH}"
+echo "  Default approve  : ${NEW_DEFAULT_APPROVE}"
+echo "  Draft count      : ${NEW_SNAP_DRAFT_COUNT}"
+echo "  Env file         : ${ENV_FILE}"
 echo ""
 echo "  Useful commands:"
-echo "    ./deploy.sh --status        → next run time + device status"
-echo "    ./deploy.sh --run-now       → fire immediately"
-echo "    ./deploy.sh --logs          → live journal log tail"
-echo "    ./deploy.sh --reconfigure   → change schedule / env vars"
+echo "    ./deploy.sh --status        → next run times + device status"
+echo "    ./deploy.sh --prepare-now   → generate & publish drafts immediately"
+echo "    ./deploy.sh --run-now       → poll replies & send immediately"
+echo "    ./deploy.sh --logs          → live journal log tail (prepare & send)"
+echo "    ./deploy.sh --reconfigure   → change schedules / env vars"
 echo ""
-systemctl list-timers "${TIMER_NAME}" --no-pager 2>/dev/null || true
+systemctl list-timers "${PREPARE_TIMER_NAME}" "${SEND_TIMER_NAME}" --no-pager 2>/dev/null || true
